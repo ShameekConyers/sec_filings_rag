@@ -1,13 +1,22 @@
-"""S1: read each filing's header block into a typed :class:`FilingMetadata`.
+"""Ingest stages S1-S2: read each filing's header into a typed :class:`FilingMetadata`, and
+strip the inline-XBRL tag soup out of the body.
 
 The corpus ``manifest.json`` is just a flat list of filenames with no per-filing metadata, so
 everything comes from the header block that sits before the first ``====`` separator line. The
 header is the source of truth, never the filename.
 
-The one field that has to be right is ``calendar_year`` (the year of the period of report). Get
-it wrong and every temporal question quietly buckets into the wrong year, so the parser resolves
-it through an explicit, order-sensitive fallback chain, and the tests check it against an
-independent EDGAR oracle.
+The one header field that has to be right is ``calendar_year`` (the year of the period of
+report). Get it wrong and every temporal question quietly buckets into the wrong year, so the
+parser resolves it through an explicit, order-sensitive fallback chain, and the tests check it
+against an independent EDGAR oracle.
+
+S2 reads the body (the complement of the header) and removes the iXBRL markup that sits between
+the ``====`` separator and the real document. The markup carries no answer content, it bloats
+token counts, and a fasb.org URL repeated hundreds of times poisons BM25 term stats. The one way
+this goes wrong is invisible and expensive: a "drop non-prose" heuristic keyed on character ratio
+would also delete every financial table (a row like ``383,285 | (3) | % | 394,328`` is mostly
+digits and pipes), silently gutting every numeric question. So S2 strips by iXBRL signature only,
+never by character ratio, and a golden test proves the tables survive.
 
 Note:
     This module is pure, offline regex and string work: no LLM calls, no network. EDGAR is
@@ -38,6 +47,20 @@ _SEPARATOR_RE = re.compile(r"^=+$")
 _ACCESSION_FOLDER_RE = re.compile(r"\b(\d{18})\b")
 # Any 8-digit run, candidate YYYYMMDD, in the URL slug.
 _EIGHT_DIGIT_RE = re.compile(r"\d{8}")
+
+# S2 iXBRL signature, rule 1: the structured namespace tokens that only appear in inline-XBRL
+# markup, never in filing prose or number tables. `us-gaap` (bare, no colon) is deliberate: it
+# catches both the fact-tag form `us-gaap:Revenues` (in all 245 iXBRL files) and the URL form
+# `.../us-gaap/2023#...` in one token. `xbrli:` / `iso4217:` catch the reduced-header family
+# (NVDA et al.). A bare `xbrl` is NOT used: GE's prose mentions "XBRL" in a sentence, so a bare
+# token would drop a real line and break its zero-iXBRL passthrough.
+_IXBRL_TOKEN_RE = re.compile(r"us-gaap|fasb\.org|xbrli:|iso4217:", re.IGNORECASE)
+# S2 iXBRL signature, rule 2: the "CIK runs" guard for a stray markup fragment that somehow lacks
+# a namespace token. Real table figures are comma-grouped (`383,285`), so the longest unbroken
+# digit run in genuine financial data is 3; concatenated iXBRL artifacts run to 18+
+# (`000032019323000106`). 12 is a safe threshold (verified: zero non-signature lines corpus-wide
+# carry a 12+ digit run). Rule 1 already does all the real work; this is belt-and-suspenders.
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{12,}")
 
 
 def _parse_iso_date(value: str) -> date:
@@ -282,6 +305,89 @@ def read_header_text(path: Path) -> str:
                 break
             lines.append(line)
     return "".join(lines)
+
+
+def read_body_text(path: Path) -> str:
+    """Read a filing's body: everything AFTER the first ``====`` separator line.
+
+    The exact complement of :func:`read_header_text`. Reuses the same ``_SEPARATOR_RE`` so the
+    header/body partition is lossless and consistent: the separator line itself belongs to
+    NEITHER side. Reads the whole body into memory (even JPM's 10-K at ~377K tokens is ~1.5MB of
+    text, fine for in-memory string work). Explicit UTF-8 (bodies carry ``\\xa0``).
+
+    Args:
+        path: Path to a ``*_full.txt`` filing.
+
+    Returns:
+        The body text (everything after the first separator line), or ``""`` if the file has no
+        separator (defensive; not expected in this corpus).
+    """
+    lines: list[str] = []
+    seen_separator = False
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not seen_separator:
+                if _SEPARATOR_RE.match(line.strip()):
+                    seen_separator = True
+                continue
+            lines.append(line)
+    return "".join(lines)
+
+
+def _is_ixbrl_line(line: str) -> bool:
+    """Decide whether a single physical line is inline-XBRL markup to drop.
+
+    A line is iXBRL if it carries a structured namespace token (rule 1, :data:`_IXBRL_TOKEN_RE`)
+    or a 12+ digit run (rule 2, :data:`_LONG_DIGIT_RUN_RE`). Both are substring searches, so a
+    retained line's trailing newline is harmless. Never keys on character/letter ratio: that
+    would delete number tables, the disqualifying S2 error.
+
+    Args:
+        line: One physical line from a filing body (line ending may be attached).
+
+    Returns:
+        ``True`` if the line is iXBRL markup and should be dropped.
+    """
+    return bool(_IXBRL_TOKEN_RE.search(line) or _LONG_DIGIT_RUN_RE.search(line))
+
+
+def strip_ixbrl(body_text: str) -> str:
+    """Remove inline-XBRL tag-soup lines from a filing body.
+
+    Pure: text in, text out, no file I/O, so golden tests can pass strings directly. Drops each
+    line matching an iXBRL signature (see :func:`_is_ixbrl_line`) and keeps everything else
+    verbatim, including number tables.
+
+    Splits with ``splitlines(keepends=True)`` and rejoins with ``"".join(...)`` so a no-match
+    input comes back byte-identical, line endings and all. The plain ``splitlines()`` +
+    ``"\\n".join(...)`` would normalize ``\\r\\n`` and drop a trailing newline, which would fail
+    the GE passthrough (``strip_ixbrl(raw) == raw``) even though no line was dropped.
+
+    Args:
+        body_text: A filing body (typically from :func:`read_body_text`).
+
+    Returns:
+        The body with every iXBRL line removed; byte-identical to the input when nothing matches.
+    """
+    return "".join(line for line in body_text.splitlines(keepends=True) if not _is_ixbrl_line(line))
+
+
+def load_clean_body(path: Path) -> tuple[FilingMetadata, str]:
+    """Read a filing's header metadata and its iXBRL-stripped body in one call.
+
+    A thin orchestrator over the S1/S2 seam (``parse_header(read_header_text)`` plus
+    ``strip_ixbrl(read_body_text)``) so S3 can ask for one filing's metadata and clean body
+    together. The two underlying functions stay the required seam; this is convenience.
+
+    Args:
+        path: Path to a ``*_full.txt`` filing.
+
+    Returns:
+        A ``(metadata, clean_body)`` pair for the filing.
+    """
+    metadata = parse_header(read_header_text(path), _relative_source_path(path))
+    clean_body = strip_ixbrl(read_body_text(path))
+    return metadata, clean_body
 
 
 def _relative_source_path(path: Path) -> str:
