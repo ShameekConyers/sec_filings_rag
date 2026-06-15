@@ -1,0 +1,200 @@
+"""Data-model contracts and settings: the single source of truth for every phase.
+
+These are the typed Pydantic models the later spine steps (S3-S8) read from and fill in. Only
+:class:`FilingMetadata` does real work this phase (S1). :class:`Chunk`, :class:`Citation`, and
+:class:`QueryPlan` are here now as stable contracts so later phases don't drift; their owning
+phases (S3/S4, S8, S7) fill them in.
+
+Note:
+    The field names are deliberate and load-bearing. ``calendar_year`` (the year of the period
+    of report), ``fiscal_label`` (the human label, e.g. ``"FY2023"``), and ``raw_quarter`` (the
+    header ``Quarter:`` value, verbatim) are three separate fields. Don't conflate them; doing
+    that corrupts temporal bucketing and citations.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+# Project paths. The corpus lives one level inside the build directory and is gitignored;
+# the built index artifact is committed under data/index/ in later phases.
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+CORPUS_DIR: Path = PROJECT_ROOT / "edgar_corpus"
+INDEX_DIR: Path = PROJECT_ROOT / "data" / "index"
+
+
+class Settings(BaseModel):
+    """Runtime settings, sourced from the environment (secrets are never hardcoded).
+
+    Nothing here is read during S1 (pure parsing). ``openai_api_key`` is wired now so
+    later phases can depend on the contract, but it stays optional until S5/S8 need it.
+
+    Attributes:
+        corpus_dir: Directory holding the ``*_full.txt`` filings.
+        index_dir: Directory where the built index artifact is written/committed.
+        openai_api_key: OpenAI key, read from ``OPENAI_API_KEY``; ``None`` until set.
+    """
+
+    corpus_dir: Path = CORPUS_DIR
+    index_dir: Path = INDEX_DIR
+    openai_api_key: str | None = None
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        """Build settings from environment variables.
+
+        Returns:
+            A populated :class:`Settings`; ``openai_api_key`` is ``None`` when unset.
+        """
+        return cls(openai_api_key=os.environ.get("OPENAI_API_KEY"))
+
+
+class FilingMetadata(BaseModel):
+    """Filing-level metadata parsed from the in-file header block (the S1 output).
+
+    One instance per filing. Every field is parsed from the header - never the filename.
+    ``calendar_year`` is resolved through the fallback chain in :func:`fde_rag.ingest.parse_header`.
+
+    Attributes:
+        company: Issuer name, from the ``Company:`` line (e.g. ``"Apple Inc"``).
+        ticker: Trading symbol, from ``Ticker:`` (e.g. ``"AAPL"``).
+        filing_type: Normalized type (``"10-K"`` / ``"10-Q"``), text before the first ``" ("``.
+        filing_date: Filing date - always present; the reliable date and last-resort year.
+        report_period: Period-of-report end date; ``None`` on the 54 reduced-header files.
+        raw_quarter: The header ``Quarter:`` value VERBATIM (e.g. ``"2023Q3"``); display only.
+            ``None`` on the 54 reduced-header files. Never feeds ``calendar_year``.
+        calendar_year: Year of the period of report, via the fallback chain.
+        fiscal_label: Derived human label (e.g. ``"FY2023"``); shown in citations.
+        cik: Central Index Key, from ``CIK:`` (e.g. ``"0000320193"``).
+        source_url: The ``URL:`` line; S1 reads the period-end slug from it. ``None`` if absent.
+        source_path: Repo-relative POSIX path of the corpus file (portable provenance).
+    """
+
+    company: str
+    ticker: str
+    filing_type: str
+    filing_date: date
+    report_period: date | None = None
+    raw_quarter: str | None = None
+    calendar_year: int
+    fiscal_label: str
+    cik: str
+    source_url: str | None = None
+    source_path: str
+
+
+class Chunk(BaseModel):
+    """A retrievable unit of a filing - CONTRACT ONLY this phase; populated in S3/S4.
+
+    The fields mirror PHASE_PLAN "Data model" verbatim so later phases do not drift.
+    ``chunk_id`` is content-addressed and includes ``filing_date`` (not just year): KO has
+    two 10-Qs both labeled 2022Q3, so a year-only id would collide.
+
+    Attributes:
+        chunk_id: Content-addressed, stable across rebuilds (includes ``filing_date``).
+        embedding_text: Header-prepended text that gets embedded.
+        body_text: Body only - BM25 indexes this and the numeric guard matches against it.
+        ticker: Issuer ticker (from :class:`FilingMetadata`).
+        company: Issuer name.
+        filing_date: Filing date.
+        filing_type: ``"10-K"`` / ``"10-Q"``.
+        calendar_year: Year of the period of report.
+        fiscal_label: Human display label (e.g. ``"FY2023"``).
+        report_period: Period-of-report end date; ``None`` on reduced-header files.
+        raw_quarter: Header ``Quarter:`` verbatim; ``None`` on reduced-header files.
+        part: Filing part (e.g. ``"Part I"``).
+        section_canonical: Normalized section name (e.g. ``"Risk Factors"``).
+        section_raw: The raw heading text as it appeared in the filing.
+        is_table: Whether the chunk is a financial table held atomic.
+        is_empty_pointer: "No material changes" pointer; excluded from normal retrieval.
+        token_count: Body token count.
+    """
+
+    chunk_id: str
+    embedding_text: str
+    body_text: str
+    ticker: str
+    company: str
+    filing_date: date
+    filing_type: str
+    calendar_year: int
+    fiscal_label: str
+    report_period: date | None = None
+    raw_quarter: str | None = None
+    part: str | None = None
+    section_canonical: str | None = None
+    section_raw: str | None = None
+    is_table: bool = False
+    is_empty_pointer: bool = False
+    token_count: int = 0
+
+
+class Citation(BaseModel):
+    """A grounded source attribution - CONTRACT ONLY this phase; emitted by the S8 model.
+
+    The model emits these; the non-LLM numeric guard consumes them. ``quoted_span`` is the
+    exact substring the model claims to quote; the guard checks it against the cited chunk's
+    ``body_text``, not the whole assembled context.
+
+    Attributes:
+        claim: The answer sentence/number being supported.
+        chunk_id: Must exist in the assembled context (set-membership check).
+        ticker: Issuer ticker of the cited chunk.
+        filing_type: ``"10-K"`` / ``"10-Q"`` of the cited chunk.
+        calendar_year: Year of the period of report of the cited chunk.
+        section: Section the cited chunk came from.
+        quoted_span: The exact substring claimed as a quote; checked against ``body_text``.
+    """
+
+    claim: str
+    chunk_id: str
+    ticker: str
+    filing_type: str
+    calendar_year: int
+    section: str | None = None
+    quoted_span: str | None = None
+
+
+class QueryResolution(BaseModel):
+    """Per-entity resolution detail for a parsed query - CONTRACT ONLY; filled in S7.
+
+    Attributes:
+        resolved: Entities matched to corpus issuers.
+        ambiguous: Entities that matched more than one issuer.
+        unresolved: Entities not found in the corpus (drive abstention).
+    """
+
+    resolved: list[str] = Field(default_factory=list)
+    ambiguous: list[str] = Field(default_factory=list)
+    unresolved: list[str] = Field(default_factory=list)
+
+
+class QueryPlan(BaseModel):
+    """The non-LLM analysis of an incoming question - CONTRACT ONLY; built in S7.
+
+    Drives per-entity, filtered retrieval so multi-entity and temporal questions get
+    balanced coverage before the single generation call.
+
+    Attributes:
+        entities: Companies/tickers detected in the question.
+        sections: Relevant canonical sections (e.g. Risk Factors, MD&A).
+        years: Relevant calendar years for temporal questions.
+        is_temporal: Whether the question spans multiple periods.
+        is_comparative: Whether the question compares multiple entities.
+        is_numeric: Whether the question asks for a figure (triggers the numeric stance).
+        focus_entity: The single primary entity, when the question centers on one.
+        resolution: Per-entity resolution detail (resolved / ambiguous / unresolved).
+    """
+
+    entities: list[str] = Field(default_factory=list)
+    sections: list[str] = Field(default_factory=list)
+    years: list[int] = Field(default_factory=list)
+    is_temporal: bool = False
+    is_comparative: bool = False
+    is_numeric: bool = False
+    focus_entity: str | None = None
+    resolution: QueryResolution = Field(default_factory=QueryResolution)

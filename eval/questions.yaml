@@ -1,0 +1,5 @@
+# Hand-written eval questions (single-entity, multi-entity comparison, temporal).
+# Empty for now, filled in during the eval phase. Each entry will carry the question, the
+# companies it has to cover, the sections expected, and whether abstaining is the right call
+# (out-of-corpus).
+questions: []

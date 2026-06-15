@@ -1,0 +1,14 @@
+# Internal planning / working notes, not part of the submitted deliverable
+docs/private_docs/
+
+# Local tooling & secrets
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# Built index artifact is committed deliberately (see data/index/); the raw corpus is large
+# and not part of the submitted deliverable.
+edgar_corpus/

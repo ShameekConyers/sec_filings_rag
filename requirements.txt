@@ -1,0 +1,5 @@
+# Phase S1 (scaffold + header parser) dependencies - pinned for reproducibility.
+# No OpenAI / embedding libraries this phase: S1 is pure, offline parsing.
+pydantic==2.13.4   # typed data-model contracts (FilingMetadata, Chunk, Citation, QueryPlan)
+pytest==9.1.0      # golden tests (Cases A-F)
+requests==2.34.2   # one-time EDGAR oracle fixture build only (scripts/build_edgar_oracle.py)
