@@ -7,4 +7,6 @@ tiktoken==0.13.0   # S4 token counting for the ~512 chunk target and the S7 sing
 faiss-cpu==1.14.3  # flat cosine index, rebuilt at load from the committed fp16 vectors
 rank-bm25==0.2.2   # BM25Okapi sparse half of hybrid; re-fit at load, not pickled (OD-8)
 numpy==2.4.6       # vectors as fp16 .npy on disk, float32 in memory
-ollama==0.6.2      # client for local nomic-embed-text embeddings (keyless, localhost)
+ollama==0.6.2      # client for local nomic-embed-text embeddings + llama3.1 generation (keyless)
+# S8 generation: the one grounded answer call in live mode (claude-opus-4-8, Messages API).
+anthropic==0.109.2 # messages.parse + output_format structured outputs; reads ANTHROPIC_API_KEY from env

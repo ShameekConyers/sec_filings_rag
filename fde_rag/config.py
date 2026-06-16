@@ -42,7 +42,7 @@ NOMIC_QUERY_PREFIX: str = "search_query: "
 
 # Answer model (S8): the MODE switch. Declared here so the config has one home; consumed in S8.
 # S5 makes no generation call, so these are deliberately unused this phase.
-LIVE_GEN_MODEL: str = "claude-opus-4-8"        # MODE=live  (Anthropic Messages API)
+LIVE_GEN_MODEL: str = "claude-sonnet-4-6"      # MODE=live  (Anthropic Messages API)
 LOCAL_GEN_MODEL: str = "llama3.1:8b"           # MODE=local (Ollama, keyless)
 OLLAMA_HOST: str = "http://localhost:11434"    # Ollama host (embeddings now; local generation in S8)
 
@@ -227,6 +227,56 @@ class Citation(BaseModel):
     calendar_year: int
     section: str | None = None
     quoted_span: str | None = None
+
+
+class SourceRef(BaseModel):
+    """What the S8 model emits per supported claim - the only citation data trusted from the model.
+
+    The model copies ``chunk_id`` verbatim from the SOURCE bracket and quotes the exact supporting
+    span. Everything else in a :class:`Citation` (ticker, filing_type, calendar_year, section) is
+    derived post-generation from the cited chunk's real metadata, never from the model: the S7
+    SOURCE header shows the company name and ``fiscal_label``, not the ticker or an integer year, so
+    asking the model to fill those would force it to infer them. The model points and quotes; the
+    index supplies the trustworthy metadata (OD-20).
+
+    Attributes:
+        claim: The answer sentence/number this source supports.
+        chunk_id: The bracketed content-addressed id from the SOURCE header (membership-checked
+            against ``ctx.chunk_ids`` post-generation).
+        quoted_span: The exact substring quoted from that chunk's body. Verified against the cited
+            chunk's ``body_text`` in Hardening 2, not S8.
+    """
+
+    claim: str
+    chunk_id: str
+    quoted_span: str | None = None
+
+
+class Answer(BaseModel):
+    """The structured answer the single S8 call produces - the structured-output contract.
+
+    The generation model is constrained to fill this (Anthropic structured outputs / Ollama
+    json-schema format). S9 renders ``answer`` as prose; ``generate_answer`` turns ``sources`` into
+    validated :class:`Citation` objects post-generation. A flat schema (prose + flat source list, no
+    nested per-entity object) is the robust shape under structured-output constraints (OD-17).
+
+    Attributes:
+        answer: The grounded answer prose. For a comparative question, a short per-entity section
+            then a synthesis; for a single entity, a direct answer. Markdown is fine. Every factual
+            claim should map to an entry in ``sources``.
+        sources: One :class:`SourceRef` per supported claim. Each ``chunk_id`` must be a chunk in the
+            assembled context (the non-LLM membership check enforces this post-generation).
+        abstained: True when the model declines because the filings don't cover the question (an
+            in-corpus entity with no relevant content, a live-data question, etc.). When True,
+            ``answer`` explains why and ``sources`` may be empty.
+        coverage_notes: Honest caveats - uneven sector depth, a cross-company fiscal-year mismatch,
+            "largely similar" boilerplate. ``None`` when there's nothing to caveat.
+    """
+
+    answer: str
+    sources: list[SourceRef] = Field(default_factory=list)
+    abstained: bool = False
+    coverage_notes: str | None = None
 
 
 class QueryResolution(BaseModel):
