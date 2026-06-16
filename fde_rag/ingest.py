@@ -1,5 +1,6 @@
-"""Ingest stages S1-S3: read each filing's header into a typed :class:`FilingMetadata`, strip
-the inline-XBRL tag soup out of the body, and split the clean body into its named Item sections.
+"""Ingest stages S1-S4: read each filing's header into a typed :class:`FilingMetadata`, strip
+the inline-XBRL tag soup out of the body, split the clean body into its named Item sections, and
+cut each section into the retrievable :class:`Chunk` objects the index is built from.
 
 The corpus ``manifest.json`` is just a flat list of filenames with no per-filing metadata, so
 everything comes from the header block that sits before the first ``====`` separator line. The
@@ -27,6 +28,17 @@ pipe headings, the JNJ reversed MD&A title, the TSLA/NVDA running-header glue, a
 references, all of which broke simpler negative filters. A cleanup pre-pass runs first to strip the
 running-header glue that would otherwise hide a heading from ``\\bItem``.
 
+S4 cuts each section into :class:`Chunk` objects. Prose runs are windowed into ~512-token chunks
+(o200k_base, the gpt-5.5 tokenizer) with a light segment-aligned overlap, and financial tables are
+kept atomic: a pipe table is one run of pipe-delimited lines, so S4 detects that run and keeps it
+whole in a single chunk, with the statement title and its scale note ("in millions") prepended from
+a char-capped tail of the preceding text. Splitting a table on the 512 window is the failure mode
+the numeric guard can't survive: it matches a quoted number against ``chunk.body_text``, so a
+shredded income statement loses "394,328" next to "Total net sales". S4 also owns the ``\\xa0``
+normalization of stored text, the ``embedding_text`` header prefix, the ``token_count``, and the
+content-addressed ``chunk_id``. It parses no table cells (the documented cut): a row keeps its scale
+note and stays whole so the model can read it.
+
 Note:
     This module is pure, offline regex and string work: no LLM calls, no network. EDGAR is
     only ever touched by the test-only oracle script, never by the parser itself.
@@ -34,12 +46,17 @@ Note:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from fde_rag.config import PROJECT_ROOT, FilingMetadata, Section
+from fde_rag.config import PROJECT_ROOT, Chunk, FilingMetadata, Section
+
+if TYPE_CHECKING:  # tiktoken is loaded lazily at chunk time; keep importing ingest offline and cheap
+    import tiktoken
 
 # The one reduced-header outlier that needs a manual call (see docs/private_docs/ASSUMPTIONS.md /
 # Case D). It's GE Capital's FY2014 10-K: the header has no Report Period, the URL slug
@@ -702,3 +719,361 @@ def iter_corpus(corpus_dir: str | Path) -> Iterator[FilingMetadata]:
     for path in sorted(directory.glob("*_full.txt")):
         header_text = read_header_text(path)
         yield parse_header(header_text, _relative_source_path(path))
+
+
+# ---------------------------------------------------------------------------------------------
+# S4: cut each named section into retrievable Chunks (prose windows + atomic tables).
+#
+# The load-bearing call is keeping a pipe table whole with its scale note. A table block is a run
+# of `\n`-separated, pipe-delimited lines; split it on the 512 window and the numeric guard can no
+# longer find "394,328" next to "Total net sales", and a comparison answer loses the prior-year
+# columns. So a table block is one atomic chunk. The corpus evidence behind every constant here is
+# in docs/private_docs/claude_phase_S4.md.
+# ---------------------------------------------------------------------------------------------
+
+# Chunk-size targets, in o200k_base tokens (the gpt-5.5 tokenizer; see _get_encoder). A prose chunk
+# packs segments up to TARGET_TOKENS and carries at most OVERLAP_TOKENS of the previous chunk's
+# trailing text, so it never exceeds TARGET_TOKENS + OVERLAP_TOKENS. Tables are exempt: kept whole.
+TARGET_TOKENS: int = 512
+OVERLAP_TOKENS: int = 64
+# A table chunk reaches back for the statement title + scale note that sit glued right above the
+# first pipe row. The whole preceding "line" can be a 1500-6000 char audit blob (AMZN KAM, TSLA's
+# full audit report), but the title + "(In millions)" always sit at its TAIL, so prepend only the
+# last 300 chars. Verified: 300 chars carries "in millions" on AAPL, AMZN, and TSLA.
+HEADER_CONTEXT_CHARS: int = 300
+
+# Sentence-boundary split for the prose packer. Glued prose like `notes.Apple Inc.CONSOLIDATED`
+# (a period with no following space) does NOT split here, so a run-on segment can exceed the target;
+# _window_prose hard-splits those on a token window so no prose chunk blows past the bound.
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+# Slug for the chunk_id: lowercase, every non-alphanumeric run becomes a single "-", ends trimmed.
+# "Risk Factors" -> "risk-factors", "MD&A" -> "md-a", "Financial Statements" -> "financial-statements".
+_SLUG_NONALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+# One lazily-loaded, module-level encoder. o200k_base (gpt-5.5) over cl100k (the embedding
+# tokenizer) because the binding constraint is the single-call context budget in S7, which is
+# gpt-5.5; the 8191-token embedding input limit is never close at a ~512 target. tiktoken fetches
+# the vocab once on first use and caches it on disk, so this is offline after the first encode.
+_ENCODER: "tiktoken.Encoding | None" = None
+
+
+def _get_encoder() -> "tiktoken.Encoding":
+    """Return the cached o200k_base encoder, loading it on first use.
+
+    Imports ``tiktoken`` lazily so importing this module stays offline and import-cheap; the vocab
+    is fetched once (network) and cached on disk, then reused for the life of the process.
+
+    Returns:
+        The shared ``o200k_base`` encoding.
+    """
+    global _ENCODER
+    if _ENCODER is None:
+        import tiktoken
+
+        _ENCODER = tiktoken.get_encoding("o200k_base")
+    return _ENCODER
+
+
+def count_tokens(text: str) -> int:
+    """Count o200k_base tokens in a string (the size unit for the ~512 target and S7's budget).
+
+    Args:
+        text: The text to measure.
+
+    Returns:
+        The token count under the gpt-5.5 tokenizer.
+    """
+    return len(_get_encoder().encode(text))
+
+
+def _normalize_ws(text: str) -> str:
+    """Replace non-breaking spaces with plain spaces so embedding and BM25 see ordinary whitespace.
+
+    S3 leaves ``\\xa0`` in the section text on purpose (e.g. AAPL's jammed ``Item 1A.\\xa0\\xa0Risk
+    Factors``). A single replace is enough; ``\\n`` is kept because the prose-vs-table structure and
+    the table rows depend on it.
+
+    Args:
+        text: The section text from S3 (not yet ``\\xa0``-normalized).
+
+    Returns:
+        The text with every ``\\xa0`` turned into a plain space.
+    """
+    return text.replace("\xa0", " ")
+
+
+def _section_slug(name: str) -> str:
+    """Slugify a canonical section name for the chunk_id (lowercase, hyphen-joined, trimmed).
+
+    Args:
+        name: The canonical section name (e.g. ``"Risk Factors"``, ``"MD&A"``).
+
+    Returns:
+        The slug (e.g. ``"risk-factors"``, ``"md-a"``).
+    """
+    return _SLUG_NONALNUM_RE.sub("-", name.lower()).strip("-")
+
+
+def _chunk_id(metadata: FilingMetadata, section_canonical: str, seq: int, body_text: str) -> str:
+    """Build the content-addressed chunk_id.
+
+    Format ``{ticker}_{ft}_{filing_date}_{slug}_{seq:03d}_{sha1(body_text)[:8]}`` where ``ft`` is
+    the filing type with its hyphen removed (``"10-K"`` -> ``"10K"``). ``filing_date`` is included,
+    not just the year: KO has two 2022Q3 10-Qs (filed 2022-07-27 and 2022-10-26) and a year-only id
+    would collide (invariant #5). The ``sha1(body_text)[:8]`` suffix makes the id genuinely
+    content-addressed: stable across a rebuild when the body is unchanged, and changed when the
+    chunker changes the body (the "rebuild the index if you change the chunker" story).
+
+    Args:
+        metadata: The filing's S1 metadata (supplies ticker, filing type, filing date).
+        section_canonical: The canonical section name, slugified into the id.
+        seq: The 0-based chunk index within the section.
+        body_text: The chunk body, hashed for the content-addressed suffix.
+
+    Returns:
+        The chunk_id string.
+    """
+    ft = metadata.filing_type.replace("-", "")
+    slug = _section_slug(section_canonical)
+    digest = hashlib.sha1(body_text.encode("utf-8")).hexdigest()[:8]
+    return f"{metadata.ticker}_{ft}_{metadata.filing_date}_{slug}_{seq:03d}_{digest}"
+
+
+def _find_table_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """Find pipe-table blocks as ``(start, end)`` line-index spans (``end`` exclusive).
+
+    A line is table-ish if it contains at least one ``|``. A table block is a run of consecutive
+    table-ish lines that is at least 2 lines long AND has at least one line with 2 or more ``|`` (so
+    a lone prose line with a stray pipe doesn't start a table). This catches the AAPL income
+    statement (every row is pipe-delimited) and ignores ordinary prose. It is tuned to these clean
+    pipe statements, not a general table detector (OD-6): verified corpus-wide that a real table
+    always arrives as a multi-line pipe run (0 of 218 Financial Statements sections glue >=20 pipes
+    onto a single line), so a single-line pointer section correctly yields no table block.
+
+    Known limit (OD-6, accepted): a statement broken by a non-pipe subheader line (the balance
+    sheet's ``LIABILITIES AND SHAREHOLDERS' EQUITY:``) splits into two blocks here, and the second
+    loses its scale note downstream. The income statement is contiguous and unaffected; the fix
+    options (T1-T6) are in OPEN_DECISIONS.md.
+
+    Args:
+        lines: The section text split on ``\\n``.
+
+    Returns:
+        The table-block spans in document order; empty when the section has no pipe table.
+    """
+    spans: list[tuple[int, int]] = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        if "|" not in lines[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and "|" in lines[j]:
+            j += 1
+        run = lines[i:j]
+        if len(run) >= 2 and any(line.count("|") >= 2 for line in run):
+            spans.append((i, j))
+        i = j
+    return spans
+
+
+def _hard_split_on_tokens(text: str) -> list[str]:
+    """Split a single over-long segment into pieces of at most TARGET_TOKENS tokens.
+
+    The safety net for a run-on the sentence splitter can't break (glued prose with no space after
+    a period, or a table blob). Splits on the token sequence so no piece blows past the target;
+    decoding a token slice can't cut mid-token, only at a token boundary.
+
+    Args:
+        text: A segment whose token count exceeds TARGET_TOKENS.
+
+    Returns:
+        The segment in order as pieces, each at most TARGET_TOKENS tokens.
+    """
+    encoder = _get_encoder()
+    tokens = encoder.encode(text)
+    return [encoder.decode(tokens[i : i + TARGET_TOKENS]) for i in range(0, len(tokens), TARGET_TOKENS)]
+
+
+def _window_prose(text: str) -> list[str]:
+    """Window prose into ~512-token chunks with a light segment-aligned overlap.
+
+    Splits on sentence boundaries, hard-splits any single run-on segment past TARGET_TOKENS, then
+    greedily packs segments until adding the next would exceed TARGET_TOKENS. Each new chunk is
+    seeded with the trailing segments of the just-emitted chunk whose combined tokens are at most
+    OVERLAP_TOKENS, so a fact split across a boundary is retrievable from either side and the
+    overlap never cuts mid-word. A chunk therefore stays at most ``TARGET_TOKENS + OVERLAP_TOKENS``.
+
+    Args:
+        text: A prose run (the text between/around table blocks), ``\\xa0``-normalized.
+
+    Returns:
+        The prose chunks in order; empty when the run is whitespace-only.
+    """
+    segments: list[str] = []
+    for raw_segment in _SENTENCE_SPLIT_RE.split(text):
+        segment = raw_segment.strip()
+        if not segment:
+            continue
+        if count_tokens(segment) > TARGET_TOKENS:
+            segments.extend(_hard_split_on_tokens(segment))
+        else:
+            segments.append(segment)
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_tokens = 0
+    for segment in segments:
+        segment_tokens = count_tokens(segment)
+        if current and current_tokens + segment_tokens > TARGET_TOKENS:
+            chunks.append(" ".join(current))
+            current, current_tokens = _overlap_seed(current)
+        current.append(segment)
+        current_tokens += segment_tokens
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def _overlap_seed(segments: list[str]) -> tuple[list[str], int]:
+    """Pick the trailing segments to carry into the next chunk as overlap.
+
+    Walks the just-emitted chunk's segments from the end, keeping as many as fit within
+    OVERLAP_TOKENS. Returns an empty seed when even the last segment alone exceeds the budget (a
+    single long segment simply gets no overlap rather than a mid-word slice).
+
+    Args:
+        segments: The segments of the chunk just emitted.
+
+    Returns:
+        A ``(seed_segments, seed_token_count)`` pair to start the next chunk with.
+    """
+    seed: list[str] = []
+    seed_tokens = 0
+    for segment in reversed(segments):
+        segment_tokens = count_tokens(segment)
+        if seed_tokens + segment_tokens > OVERLAP_TOKENS:
+            break
+        seed.insert(0, segment)
+        seed_tokens += segment_tokens
+    return seed, seed_tokens
+
+
+def _make_chunk(
+    body_text: str, is_table: bool, seq: int, section: Section, metadata: FilingMetadata
+) -> Chunk:
+    """Build one :class:`Chunk`, stamping the section's and filing's metadata onto it.
+
+    Sets ``embedding_text`` to the bracketed ``[company (ticker) | type label | section]`` header
+    plus the body, keeps ``body_text`` header-free (BM25 and the numeric guard read it), and
+    computes ``token_count`` and the content-addressed ``chunk_id``. ``part`` is copied from the
+    section (always ``None`` this phase, H4) and ``is_empty_pointer`` stays ``False`` (H3).
+
+    Args:
+        body_text: The chunk body, already ``\\xa0``-normalized and header-free.
+        is_table: ``True`` for an atomic table-block chunk, else ``False``.
+        seq: The 0-based chunk index within the section.
+        section: The source section (supplies the canonical and raw section names, and ``part``).
+        metadata: The filing's S1 metadata, copied onto the chunk.
+
+    Returns:
+        The populated chunk.
+    """
+    header = (
+        f"[{metadata.company} ({metadata.ticker}) | "
+        f"{metadata.filing_type} {metadata.fiscal_label} | {section.section_canonical}]"
+    )
+    return Chunk(
+        chunk_id=_chunk_id(metadata, section.section_canonical, seq, body_text),
+        embedding_text=f"{header}\n{body_text}",
+        body_text=body_text,
+        ticker=metadata.ticker,
+        company=metadata.company,
+        filing_date=metadata.filing_date,
+        filing_type=metadata.filing_type,
+        calendar_year=metadata.calendar_year,
+        fiscal_label=metadata.fiscal_label,
+        report_period=metadata.report_period,
+        raw_quarter=metadata.raw_quarter,
+        part=section.part,
+        section_canonical=section.section_canonical,
+        section_raw=section.section_raw,
+        is_table=is_table,
+        is_empty_pointer=False,
+        token_count=count_tokens(body_text),
+    )
+
+
+def chunk_section(section: Section, metadata: FilingMetadata) -> list[Chunk]:
+    """Cut one named section into retrievable Chunks (prose windows + atomic tables).
+
+    Normalizes non-breaking spaces, isolates pipe-table blocks and keeps each whole with its
+    scale note and period header prepended, windows the remaining prose into ~512-token chunks
+    with light overlap, and stamps the section's and filing's metadata onto every Chunk.
+
+    Args:
+        section: One named Section from S3 (heading-inclusive text, not \\xa0-normalized).
+        metadata: The filing's S1 metadata, copied onto each Chunk.
+
+    Returns:
+        The section's chunks in document order. Empty when the section has no usable text.
+    """
+    text = _normalize_ws(section.text)
+    if not text.strip():
+        return []
+
+    lines = text.split("\n")
+    table_spans = _find_table_blocks(lines)
+
+    # Walk the section as alternating prose runs and table blocks, in document order.
+    segments: list[tuple[bool, int, int]] = []  # (is_table, start_line, end_line)
+    pos = 0
+    for start, end in table_spans:
+        if start > pos:
+            segments.append((False, pos, start))
+        segments.append((True, start, end))
+        pos = end
+    if pos < len(lines):
+        segments.append((False, pos, len(lines)))
+
+    chunks: list[Chunk] = []
+    seq = 0
+    for index, (is_table, start, end) in enumerate(segments):
+        block_text = "\n".join(lines[start:end])
+        if is_table:
+            # Prepend the tail of the immediately preceding prose run so the table keeps the
+            # statement title and its scale note ("in millions") that sit glued just above it.
+            tail = ""
+            if index > 0 and not segments[index - 1][0]:
+                prev_start, prev_end = segments[index - 1][1], segments[index - 1][2]
+                tail = "\n".join(lines[prev_start:prev_end])[-HEADER_CONTEXT_CHARS:]
+            body_text = f"{tail}\n{block_text}" if tail.strip() else block_text
+            if not body_text.strip():
+                continue
+            chunks.append(_make_chunk(body_text, True, seq, section, metadata))
+            seq += 1
+        else:
+            for window in _window_prose(block_text):
+                if not window.strip():
+                    continue
+                chunks.append(_make_chunk(window, False, seq, section, metadata))
+                seq += 1
+    return chunks
+
+
+def chunk_filing(path: Path) -> list[Chunk]:
+    """Load a filing and chunk all of its named sections (the per-filing S4 entry).
+
+    Args:
+        path: Path to a corpus ``*_full.txt`` filing.
+
+    Returns:
+        Every chunk of the filing in document order. Empty for a zero-section filing
+        (MS incorporates risk factors by reference, OD-3).
+    """
+    metadata, sections = load_sections(path)
+    chunks: list[Chunk] = []
+    for section in sections:
+        chunks.extend(chunk_section(section, metadata))
+    return chunks

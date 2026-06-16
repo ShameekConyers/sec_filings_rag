@@ -3,3 +3,4 @@
 pydantic==2.13.4   # typed data-model contracts (FilingMetadata, Chunk, Citation, QueryPlan)
 pytest==9.1.0      # golden tests (Cases A-F)
 requests==2.34.2   # one-time EDGAR oracle fixture build only (scripts/build_edgar_oracle.py)
+tiktoken==0.13.0   # S4 token counting for the ~512 chunk target and the S7 single-call budget
