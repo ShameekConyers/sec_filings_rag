@@ -17,15 +17,25 @@ and this page's job is not to flatten that.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-import streamlit as st
+# `streamlit run fde_rag/app.py` puts this file's own directory (fde_rag/) on sys.path, not the repo
+# root, so the `fde_rag` package can't be imported the way pytest (via conftest.py) makes it work.
+# Put the repo root on the path before importing the package so the documented run command works from
+# a fresh clone with nothing installed.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from fde_rag.config import INDEX_DIR, Settings
-from fde_rag.generate import GenerationError
-from fde_rag.index import IndexBundle, load_index
-from fde_rag.pipeline import QueryOutcome, answer_question
-from fde_rag.retrieve import InvertedIndex, build_inverted_index
+import streamlit as st  # noqa: E402  (must follow the sys.path bootstrap above)
+from dotenv import load_dotenv  # noqa: E402
+
+from fde_rag.config import INDEX_DIR, Settings  # noqa: E402
+from fde_rag.generate import GenerationError  # noqa: E402
+from fde_rag.index import IndexBundle, load_index  # noqa: E402
+from fde_rag.pipeline import QueryOutcome, answer_question  # noqa: E402
+from fde_rag.retrieve import InvertedIndex, build_inverted_index  # noqa: E402
 
 # The three demo questions from the brief. B1 (the first) is the "example request ready to execute":
 # multi-entity, comparative, and the spine's headline case.
@@ -267,6 +277,10 @@ def _render_outcome(outcome: QueryOutcome, bundle: IndexBundle) -> None:
 
 def main() -> None:
     """Wire the index, settings, input widgets, and the one pipeline call, then render the outcome."""
+    # Load .env into the process env so live mode picks up ANTHROPIC_API_KEY the way the README says
+    # (Settings.from_env reads os.environ only). Explicit repo-root path so it works regardless of the
+    # working directory; load_dotenv does not override a key already set in the shell.
+    load_dotenv(_REPO_ROOT / ".env")
     st.set_page_config(page_title="FDE RAG: SEC filings Q&A", layout="wide")
 
     # Load the index once (cached). A missing artifact is the no-index case: show the build command.
