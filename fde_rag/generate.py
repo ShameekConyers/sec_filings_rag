@@ -334,7 +334,8 @@ class _OllamaGenerator:
     Reuses the embedder's cached Ollama client and its retry/backoff constants (``index.py``), so
     there's one Ollama transport in the codebase. Keyless and localhost. Asserts the answer parses
     into the schema, not answer quality (the smaller model is the offline/keyless fallback). The
-    schema is inlined (no ``$ref``) so llama can fill it reliably.
+    schema is inlined (no ``$ref``) so llama can fill it reliably. The call uses Ollama's default
+    context window (~4096 tokens); widening it was tried and reverted for latency (OD-23).
     """
 
     def __init__(self, host: str, model: str) -> None:
