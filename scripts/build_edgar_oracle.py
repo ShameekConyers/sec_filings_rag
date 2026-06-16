@@ -11,7 +11,7 @@ The production parser (:mod:`fde_rag.ingest`) stays header-only and offline. EDG
 only here, at fixture-build time.
 
 Run:
-    .venv/bin/python scripts/build_edgar_oracle.py
+    SEC_CONTACT=you@example.com .venv/bin/python scripts/build_edgar_oracle.py
 
 Note:
     Sends a real ``User-Agent`` and rate-limits to respect SEC's fair-access rules. Joins on the
@@ -23,6 +23,7 @@ Note:
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -34,8 +35,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fde_rag.config import CORPUS_DIR  # noqa: E402
 from fde_rag.ingest import _accession_from_url, iter_corpus, read_header_text, parse_header  # noqa: E402
 
-# SEC asks for a descriptive User-Agent with contact info and ~10 req/s max.
-_USER_AGENT: str = "fde-rag-research shameekconyers@gmail.com"
+# SEC asks for a descriptive User-Agent with contact info and ~10 req/s max. The contact is read
+# from SEC_CONTACT (env) so it isn't hardcoded; set it to a real address before running, since SEC
+# throttles a missing or placeholder contact.
+_CONTACT: str = os.environ.get("SEC_CONTACT", "set-SEC_CONTACT@example.com")
+_USER_AGENT: str = f"fde-rag-research {_CONTACT}"
 _REQUEST_DELAY_S: float = 0.2
 _SUBMISSIONS_URL: str = "https://data.sec.gov/submissions/CIK{cik:0>10}.json"
 _SHARD_URL: str = "https://data.sec.gov/submissions/{name}"
