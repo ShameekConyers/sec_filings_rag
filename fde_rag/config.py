@@ -18,13 +18,18 @@ import os
 from datetime import date
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # Project paths. The corpus lives one level inside the build directory and is gitignored;
 # the built index artifact is committed under data/index/ in later phases.
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 CORPUS_DIR: Path = PROJECT_ROOT / "edgar_corpus"
 INDEX_DIR: Path = PROJECT_ROOT / "data" / "index"
+
+# The answer prompt lives in a committed file, not a Python constant, so you can edit and re-run it
+# without touching code (S10, OD-26). The default ships with the repo so a fresh clone just works;
+# PROMPT_PATH (env) points the loader at a scratch file for prompt tuning in dev.
+PROMPT_PATH: Path = PROJECT_ROOT / "prompts" / "answer_prompt.md"
 
 # Embeddings (both modes): local Ollama, keyless, behind a swappable Embedder seam. Dropping
 # OpenAI (OD-9) means the same embedder builds the index in every mode, so the committed index
@@ -52,6 +57,14 @@ OLLAMA_HOST: str = "http://localhost:11434"    # Ollama host (embeddings now; lo
 # runs short or a run gets slow). The unit is chunk.token_count (the S4 count), never a re-tokenize.
 CONTEXT_BUDGET_TOKENS: int = 48000
 
+# Conversation memory (S10 Stage B). The most-recent turns are folded into the single call's user
+# message as non-citable context for entity carry-forward. MEMORY_BUDGET_TOKENS is ADDITIVE to the
+# 48K retrieval budget, never carved from it, so memory never starves multi-entity coverage; it's
+# counted with the same o200k_base tokenizer as chunk.token_count so the two are one unit. Both are
+# rehearsal-tunable caps, not measured optima.
+MEMORY_MAX_TURNS: int = 3
+MEMORY_BUDGET_TOKENS: int = 4000
+
 # Committed index artifact set (OD-7/8): fp16 vectors + gzipped chunk store + manifest. No FAISS
 # file (rebuilt at load), no BM25 pickle (re-fit at load).
 DENSE_PATH: Path = INDEX_DIR / "dense_fp16.npy"
@@ -70,6 +83,11 @@ class Settings(BaseModel):
         corpus_dir: Directory holding the ``*_full.txt`` filings.
         index_dir: Directory where the built index artifact is written/committed.
         mode: Answer-model switch, from ``MODE`` (``"live"`` Claude / ``"local"`` Llama). S8 reads it.
+        env: Operational axis, from ``APP_ENV`` (``"dev"`` re-reads the prompt file every call /
+            ``"prod"`` reads it once and caches). Orthogonal to ``mode``; default ``"prod"`` so a
+            clone is reproducible. Gates WHEN the prompt is read, never the answer path itself (OD-24).
+        prompt_path: The answer-prompt file the loader reads, from ``PROMPT_PATH`` (default the
+            committed ``prompts/answer_prompt.md``; override points dev at a scratch file).
         embed_backend: Embedder adapter to dispatch on, from ``EMBED_BACKEND`` (default ``"ollama"``).
         ollama_host: Ollama base URL, from ``OLLAMA_HOST``; used for embeddings now, generation in S8.
         anthropic_api_key: Claude key, from ``ANTHROPIC_API_KEY``; ``None`` until S8's ``live`` mode.
@@ -78,9 +96,29 @@ class Settings(BaseModel):
     corpus_dir: Path = CORPUS_DIR
     index_dir: Path = INDEX_DIR
     mode: str = "live"
+    env: str = "prod"
+    prompt_path: Path = PROMPT_PATH
     embed_backend: str = EMBED_BACKEND
     ollama_host: str = OLLAMA_HOST
     anthropic_api_key: str | None = None
+
+    @field_validator("env")
+    @classmethod
+    def _check_env(cls, value: str) -> str:
+        """Reject an unknown ``env`` up front rather than silently defaulting to one branch.
+
+        Args:
+            value: The ``env`` value to validate.
+
+        Returns:
+            The validated value.
+
+        Raises:
+            ValueError: ``value`` is neither ``"dev"`` nor ``"prod"``.
+        """
+        if value not in ("dev", "prod"):
+            raise ValueError(f"unknown env {value!r}; expected 'dev' or 'prod'")
+        return value
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -90,8 +128,11 @@ class Settings(BaseModel):
             A populated :class:`Settings`; unset variables fall back to the field defaults
             (``anthropic_api_key`` is ``None`` when unset).
         """
+        prompt_path = os.environ.get("PROMPT_PATH")
         return cls(
             mode=os.environ.get("MODE", "live"),
+            env=os.environ.get("APP_ENV", "prod"),
+            prompt_path=Path(prompt_path) if prompt_path else PROMPT_PATH,
             embed_backend=os.environ.get("EMBED_BACKEND", EMBED_BACKEND),
             ollama_host=os.environ.get("OLLAMA_HOST", OLLAMA_HOST),
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY"),

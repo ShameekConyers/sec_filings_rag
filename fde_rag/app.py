@@ -34,7 +34,7 @@ from dotenv import load_dotenv  # noqa: E402
 from fde_rag.config import INDEX_DIR, Settings  # noqa: E402
 from fde_rag.generate import GenerationError  # noqa: E402
 from fde_rag.index import IndexBundle, load_index  # noqa: E402
-from fde_rag.pipeline import QueryOutcome, answer_question  # noqa: E402
+from fde_rag.pipeline import QueryOutcome, Turn, answer_question  # noqa: E402
 from fde_rag.retrieve import InvertedIndex, build_inverted_index  # noqa: E402
 
 # The three demo questions from the brief. B1 (the first) is the "example request ready to execute":
@@ -127,6 +127,10 @@ def _render_query_plan(outcome: QueryOutcome) -> None:
     plan = outcome.plan
     st.sidebar.divider()
     st.sidebar.subheader("Query plan")
+    if outcome.entities_inherited:
+        # Carry-forward fired: this followup named no company, so it inherited the prior turn's
+        # entities. Surfacing it keeps the retrieval legible (the user sees why Apple came back).
+        st.sidebar.caption("Entities inherited from the previous turn (follow-up).")
     st.sidebar.write(f"**Entities:** {', '.join(plan.entities) or '(none)'}")
     if plan.sections:
         st.sidebar.write(f"**Sections:** {', '.join(plan.sections)}")
@@ -275,6 +279,37 @@ def _render_outcome(outcome: QueryOutcome, bundle: IndexBundle) -> None:
     _render_cost(outcome)
 
 
+def _render_thread(history: list[Turn], last_outcome: QueryOutcome | None, bundle: IndexBundle) -> None:
+    """Render the conversation as a chat thread: prior Q&A plain, the latest turn with full surfaces.
+
+    Older turns show as plain question/answer chat bubbles (the prose is enough to read the thread).
+    The latest turn renders the rich answer (sources, coverage, the one-call cost readout) from
+    ``last_outcome``, which is kept in session state so touching a widget after an answer re-renders
+    instead of wiping the screen. When ``last_outcome`` is missing (e.g. an outage cleared it), the
+    latest turn falls back to its stored prose.
+
+    Args:
+        history: The conversation history, oldest first.
+        last_outcome: The latest turn's full outcome, or ``None`` if it was cleared.
+        bundle: The loaded index, for citation company-name lookup.
+    """
+    for turn in history[:-1]:
+        with st.chat_message("user"):
+            st.markdown(turn.question)
+        with st.chat_message("assistant"):
+            st.markdown(turn.answer)
+    if not history:
+        return
+    latest = history[-1]
+    with st.chat_message("user"):
+        st.markdown(latest.question)
+    with st.chat_message("assistant"):
+        if last_outcome is not None:
+            _render_outcome(last_outcome, bundle)
+        else:
+            st.markdown(latest.answer)
+
+
 def main() -> None:
     """Wire the index, settings, input widgets, and the one pipeline call, then render the outcome."""
     # Load .env into the process env so live mode picks up ANTHROPIC_API_KEY the way the README says
@@ -299,45 +334,74 @@ def main() -> None:
     chosen_mode = _render_sidebar(default_mode, no_key)
     settings = _resolve_settings(env_settings, chosen_mode)
 
+    # Conversation state lives in session_state, so it survives the script reruns Streamlit fires on
+    # every widget interaction. history drives carry-forward + memory; last_outcome keeps the latest
+    # turn's rich surfaces (sources, cost) renderable across reruns. Session-only: a reload starts
+    # fresh, no database (S10 Stage B).
+    if "history" not in st.session_state:
+        st.session_state["history"] = []
+    history: list[Turn] = st.session_state["history"]
+
+    if st.sidebar.button("Clear conversation", disabled=not history):
+        st.session_state["history"] = []
+        st.session_state.pop("last_outcome", None)
+        st.session_state.pop("error", None)
+        st.rerun()
+
     st.title("Ask the filings")
-    example = st.selectbox("Example questions", ["(type your own)"] + DEMO_QUESTIONS, index=1)
-    default_text = "" if example == "(type your own)" else example
-    question = st.text_area("Your question", value=default_text, height=100)
-    submitted = st.button("Answer", type="primary")
 
-    # Streamlit reruns the whole script on every widget interaction. Only run the pipeline on a real
-    # submit; otherwise re-render the last outcome from session_state so touching the mode radio (or
-    # any widget) after an answer doesn't wipe the screen mid-demo.
-    if submitted:
+    # The example one-click (the "example request ready to execute"), offered before a conversation
+    # starts. B1 is the headline multi-entity comparative case; clicking seeds it as the next turn.
+    if not history:
+        st.caption("Try one of the brief's questions, or type your own below.")
+        for i, demo in enumerate(DEMO_QUESTIONS):
+            if st.button(demo, key=f"example_{i}"):
+                st.session_state["pending_question"] = demo
+                st.rerun()
+
+    # A pending example takes precedence over the chat box this run; otherwise read the chat input.
+    typed = st.chat_input("Ask about the filings, or a follow-up like 'how about its revenue?'")
+    question = st.session_state.pop("pending_question", None) or typed
+
+    if question is not None:
         if not question.strip():
-            st.warning("Type a question first.")
-            return
-        try:
-            with st.spinner("Retrieving and answering (one model call)..."):
-                outcome = answer_question(question, bundle, inv, settings)
-        except RuntimeError as exc:
-            # assemble_context's embed_query failed: the retrieval backend is down. An outage, not
-            # "not found". Keep it distinct from the abstention path. Clear any stale outcome so the
-            # error isn't shown next to a previous answer.
-            st.session_state.pop("outcome", None)
-            st.error(f"Retrieval service unavailable: {exc}")
-            return
-        except GenerationError as exc:
-            # The one generation call failed. If it's the live-mode-no-key case, give the actionable
-            # fix; otherwise it's a generation-service outage. Both are distinct from abstention.
-            st.session_state.pop("outcome", None)
-            if "ANTHROPIC_API_KEY" in str(exc):
-                st.error("Live mode needs ANTHROPIC_API_KEY. Set the key in .env, or switch to local in the sidebar.")
+            st.warning("Type a question first.")  # G1: the empty/whitespace guard, carried from S9
+        else:
+            try:
+                with st.spinner("Retrieving and answering (one model call)..."):
+                    outcome = answer_question(question, bundle, inv, settings, history=history)
+            except RuntimeError as exc:
+                # assemble_context's embed_query failed: the retrieval backend is down. An outage, not
+                # "not found", and not appended to the thread (there's no answer). Clear the stale
+                # rich outcome so the error doesn't render beside a previous answer.
+                st.session_state.pop("last_outcome", None)
+                st.session_state["error"] = f"Retrieval service unavailable: {exc}"
+            except GenerationError as exc:
+                # The one generation call failed. The live-mode-no-key case gets the actionable fix;
+                # otherwise it's a generation-service outage. Both are distinct from abstention.
+                st.session_state.pop("last_outcome", None)
+                if "ANTHROPIC_API_KEY" in str(exc):
+                    st.session_state["error"] = (
+                        "Live mode needs ANTHROPIC_API_KEY. Set the key in .env, or switch to local in the sidebar."
+                    )
+                else:
+                    st.session_state["error"] = f"Answer service unavailable: {exc}"
             else:
-                st.error(f"Answer service unavailable: {exc}")
-            return
-        st.session_state["outcome"] = outcome
+                # A clean turn (including an abstention) is appended so it joins the thread and feeds
+                # carry-forward. entities is the plan that drove retrieval (inherited or fresh).
+                st.session_state.pop("error", None)
+                history.append(
+                    Turn(question=question, answer=outcome.result.answer.answer, entities=outcome.plan.entities)
+                )
+                st.session_state["last_outcome"] = outcome
 
-    outcome = st.session_state.get("outcome")
-    if outcome is None:
-        return
-    _render_query_plan(outcome)
-    _render_outcome(outcome, bundle)
+    last_outcome: QueryOutcome | None = st.session_state.get("last_outcome")
+    if last_outcome is not None:
+        _render_query_plan(last_outcome)
+    _render_thread(history, last_outcome, bundle)
+    error = st.session_state.get("error")
+    if error:
+        st.error(error)
 
 
 if __name__ == "__main__":
