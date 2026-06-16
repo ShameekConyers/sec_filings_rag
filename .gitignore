@@ -12,3 +12,9 @@ __pycache__/
 # Built index artifact is committed deliberately (see data/index/); the raw corpus is large
 # and not part of the submitted deliverable.
 edgar_corpus/
+
+# Scratch notebooks (not part of the deliverable)
+notebooks/
+
+# Editor settings (local, not part of the deliverable)
+.vscode/

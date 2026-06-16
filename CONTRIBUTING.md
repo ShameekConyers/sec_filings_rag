@@ -6,7 +6,7 @@ A single-call RAG demo over SEC EDGAR 10-K / 10-Q filings. Python.
 ```
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-cp .env.example .env   # set OPENAI_API_KEY (not needed until S5)
+cp .env.example .env   # set ANTHROPIC_API_KEY (only needed for MODE=live; local + embeddings are keyless)
 ```
 Use `.venv/bin/python` and `.venv/bin/pytest` for everything.
 
@@ -28,7 +28,7 @@ data/index/     # the committed, prebuilt index
 - Clean, readable, **fully typed** Python. Small pure functions. Readability counts toward the grade.
 - Google-style docstrings on every function and class (`Args:` / `Returns:` / `Raises:`).
 - Comment the *why* when it isn't obvious, not the *what*.
-- Secrets come from environment variables only (`OPENAI_API_KEY`). Never hardcode them.
+- Secrets come from environment variables only (`ANTHROPIC_API_KEY`). Never hardcode them.
 - Metadata comes from each filing's **in-file header block**, never the filename.
 - Handle the unhappy paths: empty retrieval, a company that isn't in the corpus, a malformed
   question, an API error (back off, then say something clear).
