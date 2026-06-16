@@ -46,6 +46,12 @@ LIVE_GEN_MODEL: str = "claude-opus-4-8"        # MODE=live  (Anthropic Messages 
 LOCAL_GEN_MODEL: str = "llama3.1:8b"           # MODE=local (Ollama, keyless)
 OLLAMA_HOST: str = "http://localhost:11434"    # Ollama host (embeddings now; local generation in S8)
 
+# Assembled-context budget (S7, OD-12). The total token budget for the per-entity context handed to
+# the single S8 call, split into equal per-entity shares. 48K is the mid of PHASE_PLAN's 40-60K band;
+# it's a rehearsal-tuned constant, not a measured optimum (tune in S8 rehearsal if a 3-entity answer
+# runs short or a run gets slow). The unit is chunk.token_count (the S4 count), never a re-tokenize.
+CONTEXT_BUDGET_TOKENS: int = 48000
+
 # Committed index artifact set (OD-7/8): fp16 vectors + gzipped chunk store + manifest. No FAISS
 # file (rebuilt at load), no BM25 pickle (re-fit at load).
 DENSE_PATH: Path = INDEX_DIR / "dense_fp16.npy"
