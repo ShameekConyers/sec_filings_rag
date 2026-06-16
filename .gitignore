@@ -18,3 +18,6 @@ notebooks/
 
 # Editor settings (local, not part of the deliverable)
 .vscode/
+
+# Generated eval report (the eval runners write this locally; not part of the public repo)
+docs/EVAL_NOTES.md

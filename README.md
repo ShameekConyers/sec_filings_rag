@@ -38,7 +38,7 @@ export the key yourself. Embeddings stay local and keyless in both modes.
 # The app: question box -> grounded cited answer + sources panel + query plan
 MODE=local .venv/bin/streamlit run fde_rag/app.py
 
-# Eval: deterministic Tier-1 metrics, written to docs/EVAL_NOTES.md (needs Ollama for the embedding)
+# Eval: deterministic Tier-1 metrics over the question set (needs Ollama for the embedding)
 MODE=local .venv/bin/python eval/run_eval.py
 
 # Tests: the golden suite (S1 header oracle through the S11 eval metrics)
@@ -61,7 +61,7 @@ no generation call, so it's keyless:
 
 To tune the prompt, launch the app with `APP_ENV=dev` and it re-reads `prompts/answer_prompt.md` on
 every question. The default (`prod`) reads it once and freezes it, so a demo stays reproducible.
-The offline RAGAS layer (Tier 2) is a separate runner, `eval/run_ragas.py`; see `docs/EVAL_NOTES.md`.
+The offline RAGAS layer (Tier 2) is a separate runner, `eval/run_ragas.py`.
 
 ## Layout
 
@@ -72,7 +72,7 @@ prompts/    answer_prompt.md (the live [SYSTEM]/[USER] prompt, edit and re-run)
 eval/       questions.yaml | metrics.py | run_eval.py (Tier-1) | run_ragas.py (Tier-2)
 scripts/    build_edgar_oracle.py (test-only fixture builder)
 tests/      golden suite (S1 header oracle through the S11 eval metrics)
-docs/       PROMPT_LOG.md | EVAL_NOTES.md | ASSUMPTIONS.md
+docs/       PROMPT_LOG.md | ASSUMPTIONS.md
 data/index/ built index artifact (committed)
 ```
 
