@@ -1,0 +1,13 @@
+# Eval-only dependencies, kept OUT of requirements.txt so the shipped app stays lean (OD-32).
+# Install only when running the eval harness:
+#   .venv/bin/pip install -r requirements-eval.txt
+#
+# Tier-1 (eval/metrics.py, eval/run_eval.py) needs only PyYAML on top of the app deps; everything
+# below PyYAML is Tier-2 (eval/run_ragas.py), the offline RAGAS judge.
+PyYAML==6.0.3          # read eval/questions.yaml (the only Tier-1 extra dep)
+# Tier-2: the offline RAGAS judge over already-generated answers (faithfulness, answer_relevancy,
+# context_precision). Wired to the project stack (Anthropic/Ollama), no OpenAI (OD-9).
+ragas==0.2.14          # the three reference-free metrics + evaluate()
+datasets==3.2.0        # ragas evaluate() takes a datasets.Dataset
+langchain-anthropic==0.3.3  # ChatAnthropic judge for MODE=live (claude-sonnet-4-6)
+langchain-ollama==0.2.3     # ChatOllama judge for MODE=local + nomic-embed-text embeddings

@@ -1,5 +1,110 @@
-# Hand-written eval questions (single-entity, multi-entity comparison, temporal).
-# Empty for now, filled in during the eval phase. Each entry will carry the question, the
-# companies it has to cover, the sections expected, and whether abstaining is the right call
-# (out-of-corpus).
-questions: []
+# The eval question set. Seeded from the A-H rows in docs/private_docs/EVAL_AND_RUBRIC.md,
+# trimmed to the 11 that exercise the dimensions the Tier-1 metrics actually score: single-entity,
+# multi-entity coverage, temporal, sector breadth, numeric, and abstention (out-of-corpus and
+# in-corpus-but-not-in-filings).
+#
+# Each entry carries only the cheap labels the deterministic metrics need:
+#   expected_entities  - tickers the assembled context must cover (coverage rate, balance)
+#   expected_sections  - canonical sections the routed chunks should come from (section precision).
+#                        These are the names analyze_query routes the intent to (Risk Factors, MD&A,
+#                        Financial Statements, Legal Proceedings, Business). A question that routes to
+#                        several lists them all; a chunk in any one counts as on-section.
+#   should_abstain     - True when the right answer is "not in the filings" (no model fabrication)
+#   abstain_kind       - how the abstention should fire: "retrieval" (no corpus entity, decided
+#                        before any model call) or "model" (entity is in the corpus but the answer
+#                        isn't in its filings, so the single call must decline). Null when
+#                        should_abstain is False. The two are scored the same but fail differently:
+#                        retrieval abstention is deterministic, model abstention depends on the
+#                        generation model (reliable on live Sonnet, noisy on the local Llama).
+#
+# No reference_answer: the Tier-2 reference metrics (context_recall, answer_correctness) are out of
+# scope (OD-31), so the labels stop at what the reference-free metrics consume.
+
+questions:
+  - id: A1
+    category: single-entity
+    question: "What are Apple's primary risk factors?"
+    expected_entities: [AAPL]
+    expected_sections: [Risk Factors]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: A2
+    category: single-entity
+    question: "What does NVIDIA say about competition in its business?"
+    expected_entities: [NVDA]
+    expected_sections: [Business]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: B1
+    category: multi-entity
+    question: "What are the primary risk factors facing Apple, Tesla, and JPMorgan, and how do they compare?"
+    expected_entities: [AAPL, TSLA, JPM]
+    expected_sections: [Risk Factors]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: B2
+    category: multi-entity
+    question: "Compare the regulatory risks of JPMorgan and Bank of America."
+    expected_entities: [JPM, BAC]
+    expected_sections: [Legal Proceedings, Risk Factors]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: C1
+    category: temporal
+    question: "How has NVIDIA's revenue and growth outlook changed over the last two years?"
+    expected_entities: [NVDA]
+    expected_sections: [MD&A, Financial Statements]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: D1
+    category: sector
+    question: "What regulatory risks do major pharmaceutical companies face, and how are they addressing them?"
+    expected_entities: [JNJ, PFE, MRK, ABBV, LLY]
+    expected_sections: [Legal Proceedings, Risk Factors]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: E1
+    category: numeric
+    question: "What was Apple's total net sales in fiscal 2023?"
+    expected_entities: [AAPL]
+    expected_sections: [MD&A, Financial Statements]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: E2
+    category: numeric
+    question: "Compare Microsoft's and Google's R&D spending."
+    expected_entities: [MSFT, GOOG]
+    expected_sections: [MD&A, Financial Statements]
+    should_abstain: false
+    abstain_kind: null
+
+  - id: F1
+    category: abstention
+    question: "What are the risk factors for SpaceX?"
+    expected_entities: []
+    expected_sections: []
+    should_abstain: true
+    abstain_kind: retrieval
+
+  - id: F2
+    category: abstention
+    question: "What is Apple's stock price today?"
+    expected_entities: [AAPL]
+    expected_sections: []
+    should_abstain: true
+    abstain_kind: model
+
+  - id: G2
+    category: abstention
+    question: "asdfgh qwerty"
+    expected_entities: []
+    expected_sections: []
+    should_abstain: true
+    abstain_kind: retrieval
