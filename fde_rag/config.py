@@ -26,31 +26,70 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 CORPUS_DIR: Path = PROJECT_ROOT / "edgar_corpus"
 INDEX_DIR: Path = PROJECT_ROOT / "data" / "index"
 
+# Embeddings (both modes): local Ollama, keyless, behind a swappable Embedder seam. Dropping
+# OpenAI (OD-9) means the same embedder builds the index in every mode, so the committed index
+# is mode-independent. "openai"/"voyage" are the documented future adapters: build one, flip
+# EMBED_BACKEND, rebuild the index once, and nothing downstream changes.
+EMBED_BACKEND: str = "ollama"                 # the seam; only the ollama adapter is built now
+EMBED_MODEL: str = "nomic-embed-text"         # Ollama embed model, native 768-dim
+EMBED_DIM: int = 768                          # committed as fp16 to fit git without LFS (OD-7)
+EMBED_CTX_TOKENS: int = 8192                  # nomic's max window; embed input past it is truncated
+# nomic was trained with asymmetric instruction prefixes. The installed Ollama template is bare
+# ("{{ .Prompt }}", verified), so we prepend them here. Indexed text gets the doc prefix, the
+# query gets the query prefix; skipping them measurably hurts retrieval.
+NOMIC_DOC_PREFIX: str = "search_document: "
+NOMIC_QUERY_PREFIX: str = "search_query: "
+
+# Answer model (S8): the MODE switch. Declared here so the config has one home; consumed in S8.
+# S5 makes no generation call, so these are deliberately unused this phase.
+LIVE_GEN_MODEL: str = "claude-opus-4-8"        # MODE=live  (Anthropic Messages API)
+LOCAL_GEN_MODEL: str = "llama3.1:8b"           # MODE=local (Ollama, keyless)
+OLLAMA_HOST: str = "http://localhost:11434"    # Ollama host (embeddings now; local generation in S8)
+
+# Committed index artifact set (OD-7/8): fp16 vectors + gzipped chunk store + manifest. No FAISS
+# file (rebuilt at load), no BM25 pickle (re-fit at load).
+DENSE_PATH: Path = INDEX_DIR / "dense_fp16.npy"
+CHUNKS_PATH: Path = INDEX_DIR / "chunks.jsonl.gz"
+MANIFEST_PATH: Path = INDEX_DIR / "manifest.json"
+
 
 class Settings(BaseModel):
     """Runtime settings, sourced from the environment (secrets are never hardcoded).
 
-    Nothing here is read during S1 (pure parsing). ``openai_api_key`` is wired now so
-    later phases can depend on the contract, but it stays optional until S5/S8 need it.
+    S5 reads ``embed_backend`` and ``ollama_host`` (the embedder is local and keyless). ``mode``
+    and ``anthropic_api_key`` are wired now but consumed in S8: ``mode`` picks the answer model
+    and ``anthropic_api_key`` is read only by ``live`` generation. Nothing here is read during S1.
 
     Attributes:
         corpus_dir: Directory holding the ``*_full.txt`` filings.
         index_dir: Directory where the built index artifact is written/committed.
-        openai_api_key: OpenAI key, read from ``OPENAI_API_KEY``; ``None`` until set.
+        mode: Answer-model switch, from ``MODE`` (``"live"`` Claude / ``"local"`` Llama). S8 reads it.
+        embed_backend: Embedder adapter to dispatch on, from ``EMBED_BACKEND`` (default ``"ollama"``).
+        ollama_host: Ollama base URL, from ``OLLAMA_HOST``; used for embeddings now, generation in S8.
+        anthropic_api_key: Claude key, from ``ANTHROPIC_API_KEY``; ``None`` until S8's ``live`` mode.
     """
 
     corpus_dir: Path = CORPUS_DIR
     index_dir: Path = INDEX_DIR
-    openai_api_key: str | None = None
+    mode: str = "live"
+    embed_backend: str = EMBED_BACKEND
+    ollama_host: str = OLLAMA_HOST
+    anthropic_api_key: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
         """Build settings from environment variables.
 
         Returns:
-            A populated :class:`Settings`; ``openai_api_key`` is ``None`` when unset.
+            A populated :class:`Settings`; unset variables fall back to the field defaults
+            (``anthropic_api_key`` is ``None`` when unset).
         """
-        return cls(openai_api_key=os.environ.get("OPENAI_API_KEY"))
+        return cls(
+            mode=os.environ.get("MODE", "live"),
+            embed_backend=os.environ.get("EMBED_BACKEND", EMBED_BACKEND),
+            ollama_host=os.environ.get("OLLAMA_HOST", OLLAMA_HOST),
+            anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY"),
+        )
 
 
 class FilingMetadata(BaseModel):

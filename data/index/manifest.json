@@ -1,0 +1,10 @@
+{
+  "embed_backend": "ollama",
+  "embed_model": "nomic-embed-text",
+  "dimensions": 768,
+  "dtype": "float16",
+  "chunk_count": 44743,
+  "metric": "ip",
+  "doc_prefix": "search_document: ",
+  "rank_bm25_version": "0.2.2"
+}
