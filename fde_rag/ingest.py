@@ -1,5 +1,5 @@
-"""Ingest stages S1-S2: read each filing's header into a typed :class:`FilingMetadata`, and
-strip the inline-XBRL tag soup out of the body.
+"""Ingest stages S1-S3: read each filing's header into a typed :class:`FilingMetadata`, strip
+the inline-XBRL tag soup out of the body, and split the clean body into its named Item sections.
 
 The corpus ``manifest.json`` is just a flat list of filenames with no per-filing metadata, so
 everything comes from the header block that sits before the first ``====`` separator line. The
@@ -18,6 +18,15 @@ would also delete every financial table (a row like ``383,285 | (3) | % | 394,32
 digits and pipes), silently gutting every numeric question. So S2 strips by iXBRL signature only,
 never by character ratio, and a golden test proves the tables survive.
 
+S3 splits the clean body into its named Item sections (Risk Factors, MD&A, Legal Proceedings,
+Financial Statements, ...). The body is one long blob with headings jammed mid-line, so detection
+runs ``re.finditer`` over the whole string, not line by line. A hit becomes a section only when a
+known title core follows the item token and the hit isn't a table-of-contents row, an inline
+cross-reference, or a ``Part X,`` form. That positive, title-keyed test is what survives the AMZN
+pipe headings, the JNJ reversed MD&A title, the TSLA/NVDA running-header glue, and PFE's 28 inline
+references, all of which broke simpler negative filters. A cleanup pre-pass runs first to strip the
+running-header glue that would otherwise hide a heading from ``\\bItem``.
+
 Note:
     This module is pure, offline regex and string work: no LLM calls, no network. EDGAR is
     only ever touched by the test-only oracle script, never by the parser itself.
@@ -30,7 +39,7 @@ from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 
-from fde_rag.config import PROJECT_ROOT, FilingMetadata
+from fde_rag.config import PROJECT_ROOT, FilingMetadata, Section
 
 # The one reduced-header outlier that needs a manual call (see docs/private_docs/ASSUMPTIONS.md /
 # Case D). It's GE Capital's FY2014 10-K: the header has no Report Period, the URL slug
@@ -409,6 +418,272 @@ def _relative_source_path(path: Path) -> str:
         return resolved.relative_to(PROJECT_ROOT).as_posix()
     except ValueError:
         return path.name
+
+
+# ---------------------------------------------------------------------------------------------
+# S3: split the clean body into its named Item sections.
+#
+# Detection is positive and title-keyed (see the module docstring). Every regex is compiled once
+# here so the per-match hot loop stays cheap. The design and the corpus evidence behind each
+# pattern are in docs/private_docs/claude_phase_S3.md.
+# ---------------------------------------------------------------------------------------------
+
+# Cleanup pre-pass, sub 1 - the running-header/footer line `Apple Inc. | 2022 Form 10-K | 4`. The
+# company name is 1-4 capitalized word tokens (only a trailing `.?` per token, never a bare period
+# inside one), so the pattern is word-structured and can't backtrack into prose: it can't glue
+# `Statements.Apple` into one token. Worst single match across all 246 files is a 34-char footer.
+_PIPE_FOOTER_RE = re.compile(
+    r"(?:[A-Z][A-Za-z&'’-]*\.?[ \t\xa0]+){1,4}?"
+    r"\|[ \t\xa0]*\d{4}[ \t\xa0]+Form[ \t\xa0]+10-[KQ][ \t\xa0]*\|[ \t\xa0]*\d+"
+)
+# Cleanup pre-pass, sub 2 - the `35Table of Contents` running header glued before a heading.
+_TOC_HEADER_RE = re.compile(r"(?i)\d*[ \t\xa0]*Table of Contents")
+# Cleanup pre-pass, sub 3 - de-glue a word char or closing bracket jammed onto an `Item N` token,
+# which kills the `\bItem` word boundary and hides the heading. Covers the bare-page-number glue
+# (`[RESERVED]30ITEM 7`) and the 10-Q Part-divider glue (`FINANCIAL INFORMATIONItem 1.`). The sub
+# only inserts a space; it never invents an `Item N` token, so it can't manufacture a heading.
+_ITEM_DEGLUE_RE = re.compile(r"(?i)([A-Za-z0-9\]\)])(Item\s+\d)")
+
+# The item token every heading and reference opens with. finditer over the whole cleaned body.
+_ITEM_TOKEN_RE = re.compile(r"(?i)\bitem\s+\d+[A-C]?")
+
+# Step 1 - a referring cue right before the item token means an inline cross-reference, not a
+# heading. Each alternative is a whole word (leading `\b`); without it, the tail of an ordinary
+# word matches (`informati-on` -> `on`) and every Part I/II `Item 1` heading gets wrongly dropped.
+# The trailing class soaks up the gap between the cue and the item token: whitespace, a quote
+# (`Refer to "Item 1A. ...`), AND separator punctuation. The punctuation matters: JNJ enumerates
+# incorporated sections as `...operating results under: Item 7. Management's discussion...`, and
+# the colon after the cue `under` must not block the match, or the reference is mistaken for the
+# real MD&A heading. Anchored at `$` for prefix slicing.
+_REFERRING_CUE_RE = re.compile(
+    r"(?i)\b(?:see|refer(?:s|red|ring)?\s+to|under|within|in|of|to|the|and|our|on|per|"
+    r"below|above|elsewhere|note|this|both)[\s:;,\"'“”‘’]*$"
+)
+# Step 2 - the `Part II, Item 1A` inline form. Overlaps the cue check; pinned explicitly.
+_PART_PREFIX_RE = re.compile(r"(?i)\bpart\s+[ivxlc]+\s*,?\s*$")
+
+# Step 3 - a table-of-contents row: the item token, then (within the line) a page number, then a
+# newline and the NEXT `Item N` / `Part` row. TOC rows are sequential, so "page number then the
+# next contents row" is the reliable tell. A simpler "any pipe-then-digit on the line" check
+# false-rejected real headings whose section opens with a table (a `| 1,234` figure looks like a
+# page number). Matched at the item token with `.match(body, start)`.
+_TOC_ROW_RE = re.compile(
+    r"(?i)item\s+\d+[a-c]?[^\n]{0,170}?\|?[ \t\xa0]*(?:pages?[ \t\xa0]*)?"
+    r"\d[\d ,.–-]*\n[ \t\xa0]*(?:item\s+\d|part\s+[ivxlc])"
+)
+
+# Step 4 - the optional separator between the item token and the title (`Item 1A.\xa0\xa0Risk`,
+# `Item 1A. | Risk`, `ITEM 1A. RISK`). A `\n` is allowed so the AMZN `| Risk Factors` form parses;
+# a wrapped TOC row that this lets through is caught by the step-5 page-number reject.
+_SEP_SKIP_RE = re.compile(r"[.:—–-]?[ \t\xa0]*\|?[ \t\xa0\n]*")
+
+# Step 5 - a reject (not a require-capital) boundary right after the title core. Drop the hit if
+# the next thing is a quote, an em/en dash subsection, a page number, or `section(s)`. A REJECT
+# check lets a lowercase title tail through (JNJ's `...and analysis of results`) while killing
+# `Risk Factors—Pricing`, `Risk Factors" of`, `Risk Factors section,`, and `Risk Factors | 60`.
+_REJECT_BOUNDARY_RE = re.compile(
+    r"(?i)[.:]?[ \t\xa0]*(?:[\"“”‘’]|[—–]|\|?[ \t\xa0]*\d|sections?\b)"
+)
+
+# Step 5b - a quoted section-name cross-reference whose closing quote sits AFTER the full title
+# tail, past where _REJECT_BOUNDARY_RE (anchored at the distinctive-core end) can see it. KO and
+# DE write `...Analysis of Financial Condition and Results of Operations" of this report`: the core
+# matches, the tail runs on, then a closing quote plus an incorporation phrase. A real heading's
+# title never carries a closing quote before its content, so this only fires on references. Kept
+# narrow (the phrase must be an incorporation tell, not any preposition) so it can't reject a real
+# pointer section like NVDA's `Financial Statements ... is set forth in our Consolidated...`.
+_QUOTED_REF_TAIL_RE = re.compile(
+    r"(?i)[^\n\"“”]{0,90}?[\"”’][ \t\xa0]*"
+    r"(?:(?:of|in)\s+this\s+(?:report|document|annual\s+report)"
+    r"|of\s+part|incorporated|included\s+in|by\s+reference)"
+)
+
+# Step 5c - a contents row whose page number closes the title's OWN line, past the core-anchored
+# step-5 window. MRK writes `Item 8. | Financial Statements and Supplementary Data | 75\n| (a) |
+# Financial Statements | 75`: the `| 75` page number sits after the full title (so step 5 misses
+# it), and step 3 misses it too because the next contents row starts with `|`, not `Item`/`Part`.
+# A page number closing the title's own line (`| 75\n`) is the reliable TOC tell. Bounded to before
+# the first newline, so it can't catch a real heading whose financial table opens on the NEXT line.
+# The optional `[A-Za-z]-` prefix covers issuers that letter-prefix their pages (BRK's `| K-64`).
+_PAGE_TAIL_RE = re.compile(r"[^\n]{0,80}?\|[ \t\xa0]*(?:[A-Za-z]-)?\d{1,4}[ \t\xa0]*\n")
+
+# The canonical title map: (regex anchored at the title start, canonical name). Each matches the
+# DISTINCTIVE CORE of the title, not the full title, so issuer tail variants and the JNJ reversal
+# (`...of results of operations and financial condition`) still match. A curated judgment list,
+# like the S6 alias map. Ordered specific-before-generic so the first match wins correctly.
+_TITLE_MAP: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?i)risk\s+factors"), "Risk Factors"),
+    (re.compile(r"(?i)management['’]?s?\s+discussion\s+and\s+analysis"), "MD&A"),
+    (re.compile(r"(?i)legal\s+proceedings"), "Legal Proceedings"),
+    (
+        re.compile(r"(?i)quantitative\s+and\s+qualitative\s+disclosures"),
+        "Quantitative and Qualitative Disclosures",
+    ),
+    (re.compile(r"(?i)unresolved\s+staff\s+comments"), "Unresolved Staff Comments"),
+    (re.compile(r"(?i)mine\s+safety\s+disclosures"), "Mine Safety Disclosures"),
+    (
+        re.compile(r"(?i)unregistered\s+sales\s+of\s+equity\s+securities"),
+        "Unregistered Sales",
+    ),
+    (re.compile(r"(?i)defaults\s+upon\s+senior\s+securities"), "Defaults"),
+    (re.compile(r"(?i)selected\s+financial\s+data"), "Selected Financial Data"),
+    (re.compile(r"(?i)financial\s+statements"), "Financial Statements"),
+    (re.compile(r"(?i)controls\s+and\s+procedures"), "Controls and Procedures"),
+    (
+        re.compile(r"(?i)market\s+for\s+(?:the\s+)?registrant['’]?s?"),
+        "Market for Registrant Common Equity",
+    ),
+    (re.compile(r"(?i)cybersecurity"), "Cybersecurity"),
+    (re.compile(r"(?i)properties"), "Properties"),
+    (re.compile(r"(?i)\[?reserved"), "Reserved"),
+    (re.compile(r"(?i)other\s+information"), "Other Information"),
+    (re.compile(r"(?i)business"), "Business"),
+    (re.compile(r"(?i)exhibits"), "Exhibits"),
+]
+
+# How many chars before the item token to slice for the step-1/step-2 "preceded by" checks. The
+# longest cue ("referring to" + a space and a quote) fits well inside this; a generous window keeps
+# the `\b` anchor away from the slice edge so it can't false-match a truncated word.
+_PREFIX_WINDOW: int = 40
+
+
+def _clean_for_split(body: str) -> str:
+    """Strip running-header glue from a clean body before any heading detection.
+
+    Three subs in order: the ``Company | YYYY Form 10-K | Page`` pipe footer, the
+    ``Table of Contents`` running header, and a de-glue that re-spaces any word char or closing
+    bracket jammed onto an ``Item N`` token. All three are needed - the footer-only version left
+    15 of 29 demo MD&A headings hidden because a page number or header word glued to ``Item`` and
+    killed the ``\\bItem`` boundary.
+
+    Args:
+        body: The S2 output, ``strip_ixbrl(read_body_text(path))``.
+
+    Returns:
+        The body with footer/header glue removed and glued ``Item N`` tokens re-spaced. Prose is
+        preserved (the pipe-footer pattern is word-structured and can't backtrack into a sentence).
+    """
+    body = _PIPE_FOOTER_RE.sub("", body)
+    body = _TOC_HEADER_RE.sub(" ", body)
+    body = _ITEM_DEGLUE_RE.sub(r"\1 \2", body)
+    return body
+
+
+def _match_title(body: str, pos: int) -> tuple[str, int] | None:
+    """Match a known canonical title at ``pos`` in the cleaned body.
+
+    Walks the title map in order and returns the first hit. Used for step 4 of the classifier:
+    a hit is a heading only if a known title core follows the item token.
+
+    Args:
+        body: The cleaned body.
+        pos: Offset where the title is expected to start (after the item token and separator).
+
+    Returns:
+        A ``(canonical_name, title_end_offset)`` pair for the first title that matches at ``pos``,
+        or ``None`` if no known title starts there.
+    """
+    for pattern, name in _TITLE_MAP:
+        match = pattern.match(body, pos)
+        if match:
+            return name, match.end()
+    return None
+
+
+def _iter_body_headings(body: str) -> Iterator[tuple[int, str, str]]:
+    """Yield each body-heading hit in the cleaned body as ``(char_start, name, raw)``.
+
+    Runs :data:`_ITEM_TOKEN_RE` over the whole body and keeps a hit only when ALL of the positive
+    classifier steps hold: no referring cue precedes it (step 1), no ``Part X,`` precedes it (step
+    2), it isn't a sequential TOC row (step 3), a known title core follows the item token (step 4),
+    no reference/TOC continuation follows the title core (step 5), and the title tail isn't a quoted
+    section-name cross-reference (step 5b). Duplicate canonical names are collapsed to their first
+    occurrence (step 6), so the first survivor per name is the real heading.
+
+    Args:
+        body: The cleaned body (after :func:`_clean_for_split`).
+
+    Yields:
+        One ``(char_start, section_canonical, section_raw)`` tuple per surviving heading, in
+        document order, at most one per canonical name.
+    """
+    seen: set[str] = set()
+    for match in _ITEM_TOKEN_RE.finditer(body):
+        start, token_end = match.start(), match.end()
+
+        prefix = body[max(0, start - _PREFIX_WINDOW) : start]
+        if _REFERRING_CUE_RE.search(prefix):  # step 1: inline cross-reference
+            continue
+        if _PART_PREFIX_RE.search(prefix):  # step 2: `Part II, Item 1A` form
+            continue
+        if _TOC_ROW_RE.match(body, start):  # step 3: sequential table-of-contents row
+            continue
+
+        title_start = _SEP_SKIP_RE.match(body, token_end).end()  # step 4: skip the separator
+        title = _match_title(body, title_start)
+        if title is None:  # not a section we extract
+            continue
+        name, title_end = title
+
+        if _REJECT_BOUNDARY_RE.match(body, title_end):  # step 5: reference/TOC continuation
+            continue
+        if _QUOTED_REF_TAIL_RE.match(body, title_end):  # step 5b: quoted section-name reference
+            continue
+        if _PAGE_TAIL_RE.match(body, title_end):  # step 5c: page number closes the title's own line
+            continue
+        if name in seen:  # step 6: collapse duplicates to the first occurrence
+            continue
+
+        seen.add(name)
+        yield start, name, body[start:title_end]
+
+
+def split_sections(clean_body: str, metadata: FilingMetadata) -> list[Section]:
+    """Extract a filing's named Item sections from its iXBRL-stripped body.
+
+    Runs the cleanup pre-pass, then ``re.finditer`` over the full body, keeps the hits that pass
+    the positive body-heading test, collapses duplicate section names to the first occurrence, and
+    cuts one :class:`Section` per surviving heading (heading start to the next heading start,
+    sorted by position). Each section's ``text`` includes its heading line and is otherwise
+    verbatim from the cleaned body (no ``\\xa0`` rewrite; S4 normalizes for embedding).
+
+    Args:
+        clean_body: The S2 output, ``strip_ixbrl(read_body_text(path))``.
+        metadata: The filing's S1 metadata (caller handle; not load-bearing for detection).
+
+    Returns:
+        The filing's named sections in document order. Empty list when no known heading is found
+        (real for MS / JPM, which incorporate risk factors by reference).
+    """
+    body = _clean_for_split(clean_body)
+    headings = list(_iter_body_headings(body))
+
+    sections: list[Section] = []
+    for index, (start, name, raw) in enumerate(headings):
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
+        sections.append(
+            Section(
+                section_canonical=name,
+                section_raw=raw,
+                part=None,
+                text=body[start:end],
+                char_start=start,
+            )
+        )
+    return sections
+
+
+def load_sections(path: Path) -> tuple[FilingMetadata, list[Section]]:
+    """Read a filing's metadata and its split sections in one call (mirrors load_clean_body).
+
+    Args:
+        path: Path to a ``*_full.txt`` filing.
+
+    Returns:
+        A ``(metadata, sections)`` pair for the filing.
+    """
+    metadata, clean_body = load_clean_body(path)
+    return metadata, split_sections(clean_body, metadata)
 
 
 def iter_corpus(corpus_dir: str | Path) -> Iterator[FilingMetadata]:

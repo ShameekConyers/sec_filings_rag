@@ -87,6 +87,31 @@ class FilingMetadata(BaseModel):
     source_path: str
 
 
+class Section(BaseModel):
+    """One named section of a filing body - the S3 output, consumed by S4.
+
+    S4 reads section_canonical / section_raw / part off this object and stamps them onto every
+    Chunk it cuts from ``text``. The names match Chunk's on purpose so S4 copies them straight.
+
+    Attributes:
+        section_canonical: Normalized section name (e.g. ``"Risk Factors"``). Always set - S3 only
+            emits a section when a known title matched. Comes from the title text, not the item
+            number (10-Q item numbers repeat across Parts).
+        section_raw: The heading substring as it appeared (e.g. ``"Item 1A. Risk Factors"``).
+        part: Filing Part. Always ``None`` in the spine; Hardening 4 fills it in.
+        text: The section, from this heading (inclusive) to the next, cleanup-pass applied,
+            otherwise verbatim (no ``\\xa0`` rewrite; S4 normalizes for embedding).
+        char_start: Offset of the heading in the cleaned body. The body-vs-TOC oracle in the
+            golden tests, and the sort key. NOT used for chunk_id (content-addressed in S5).
+    """
+
+    section_canonical: str
+    section_raw: str
+    part: str | None = None
+    text: str
+    char_start: int
+
+
 class Chunk(BaseModel):
     """A retrievable unit of a filing - CONTRACT ONLY this phase; populated in S3/S4.
 
