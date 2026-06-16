@@ -37,7 +37,16 @@ import faiss
 import numpy as np
 from rank_bm25 import BM25Okapi
 
-from fde_rag.config import (
+# `python fde_rag/index.py` (the documented index build) puts fde_rag/ on sys.path, not the repo
+# root, so `import fde_rag` fails. Put the repo root on the path first, the same bootstrap app.py and
+# the eval runners use, so the direct-script build works as well as `python -m fde_rag.index`.
+import sys  # noqa: E402
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from fde_rag.config import (  # noqa: E402
     CHUNKS_PATH,
     CORPUS_DIR,
     DENSE_PATH,
